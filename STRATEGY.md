@@ -16,12 +16,21 @@
 
 1. It holds BTC.
 2. It makes **one** round trip, the bar's required filled trade, at the minimum size (buy 20%, later sell 100%).
-3. It times that trade. It tracks each asset's close-to-close log return against an EWMA volatility (λ = 0.94, 12-candle
-   warm-up) and buys the first asset whose candle drops at least 2 sigmas against BTC. Such drops tend to revert over
-   the next candles, so the trade's own move leans positive.
-4. It holds the position for two candles, then sells 100% (fills at the next open).
-5. Fallback: if no dip has come by the last 16 steps (4 hours), it buys anyway, retrying each line until a buy fills, so
-   the entry always has its filled trade. Any position still open at the end is closed by the replay's final sale.
+3. It times that trade. It tracks each asset's close-to-close log return against an EWMA volatility (λ = 0.94, 24-candle
+   warm-up, longer than the EWMA's ~17-sample memory so an early under-estimate cannot fake a signal) and buys the first
+   asset whose candle drops at least 2 sigmas against BTC. Such drops revert. On the practice window, 21 such dips
+   pooled over ETH/SOL/RAY moved, drift-adjusted, from the fill open: +28 bp after 1 candle, +55 after 2, +84 after 3,
+   +91 after 4, then flat. Most of the bounce is the common component (a BTC move that all three alts mirror),
+   which suggests pool-price overshoot rather than anything specific to one window.
+4. It holds the position for three candles, then sells 100% (fills at the next open). That keeps most of the bounce for
+   the least exposure.
+5. Fallback: if no dip has come by the last 16 steps (4 hours), it lowers the bar to any down candle (z ≤ −0.5). In the
+   last 8 steps it buys on any line. It retries each line until a buy fills, so the entry always has its filled
+   trade. Any position still open at the end is closed by the replay's final sale.
+
+Why only one trade, when the dip edge (~+84 bp) exceeds the 60 bp round-trip fee: the net ~+24 bp per trade is about
+1.5 standard errors on a single 3-day window. That is not enough to clearly pay costs and the extra drawdown risk, so
+it times the trade the bar forces anyway and adds none.
 
 ## Robustness
 

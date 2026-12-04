@@ -16,10 +16,17 @@ const HALF_DAY_MS = 12 * 3_600_000;
 const WINDOW_STEPS = 288; // both the practice and the final window are 288 steps of 15 minutes
 const BUY_PCT = 20; // the smallest trade the rules allow: fees scale with size, the edge does not
 const DIP_Z = -2.0; // a close-to-close move at most this many EWMA sigmas counts as a dip
-const WARMUP = 12; // candles of an asset before its volatility estimate is trusted
+// Candles of an asset before its volatility estimate is trusted: above the EWMA's ~1/(1-λ) ≈ 17-sample memory, so an
+// early, under-estimated variance cannot fake a 2-sigma dip.
+const WARMUP = 24;
 const EWMA_LAMBDA = 0.94;
-const HOLD_CANDLES = 2; // candles held after the fill before the exit order
-const FALLBACK_STEPS = 16; // the last 4 hours: trade without a dip, retrying until a fill
+// Practice window, 21 dips at z <= -2 pooled over ETH/SOL/RAY, mean drift-adjusted move from the fill open:
+// +28 bp after 1 candle, +55 after 2, +84 after 3, +91 after 4, then flat. Three candles keeps most of the bounce
+// for the least exposure (sd ~75 bp on the asset, ~15 bp on 20% of holdings).
+const HOLD_CANDLES = 3; // candles held after the fill before the exit order
+const FALLBACK_STEPS = 16; // the last 4 hours: trade without a 2-sigma dip, retrying until a fill
+const FALLBACK_FORCE_STEPS = 8; // in its first half the fallback still waits for a down candle (z <= FALLBACK_Z)
+const FALLBACK_Z = -0.5;
 
 type Decision = { action: 'hold' } | { action: 'buy' | 'sell'; pct: number };
 const HOLD: Decision = { action: 'hold' };
@@ -94,8 +101,9 @@ function decide(asset: string, t: number, close: number): Decision {
     return { action: 'sell', pct: 100 };
   }
   if (trade.phase === 'scan') {
-    const fallback = t >= endT - FALLBACK_STEPS * STEP_MS || stepsSeen >= WINDOW_STEPS - FALLBACK_STEPS;
-    if (z <= DIP_Z || fallback) {
+    const stepsLeft = Math.min((endT - t) / STEP_MS, WINDOW_STEPS - stepsSeen);
+    const wantZ = stepsLeft <= FALLBACK_FORCE_STEPS ? Infinity : stepsLeft <= FALLBACK_STEPS ? FALLBACK_Z : DIP_Z;
+    if (z <= wantZ) {
       trade = { phase: 'buying', asset, t };
       return { action: 'buy', pct: BUY_PCT };
     }
