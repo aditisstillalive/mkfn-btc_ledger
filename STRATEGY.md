@@ -25,8 +25,9 @@
 4. It holds the position for three candles, then sells 100% (fills at the next open). That keeps most of the bounce for
    the least exposure.
 5. Fallback: if no dip has come by the last 16 steps (4 hours), it lowers the bar to any down candle (z ≤ −0.5). In the
-   last 8 steps it buys on any line. It retries each line until a buy fills, so the entry always has its filled
-   trade. Any position still open at the end is closed by the replay's final sale.
+   last 8 steps it buys on the first eligible line, whatever its move: an asset that had a candle at the previous step
+   and is not the one whose buy just failed (see Robustness). It retries until a buy fills, so the entry always has
+   its filled trade. Any position still open at the end is closed by the replay's final sale.
 
 Why only one trade, when the dip edge (~+84 bp) exceeds the 60 bp round-trip fee: the net ~+24 bp per trade is about
 1.5 standard errors on a single 3-day window. That is not enough to clearly pay costs and the extra drawdown risk, so
@@ -35,13 +36,16 @@ it times the trade the bar forces anyway and adds none.
 ## Robustness
 
 - Fills are checked from timestamps: an order filled only if that asset's next line is exactly 15 minutes later.
-  Once any asset's line is later than that step, a waiting order is known to be rejected (no candle at the next step),
-  even if its asset never sends another line. A rejected buy goes back to scanning; a rejected sell is repeated.
+  A waiting order is known to be rejected (no candle at the next step) once a line is past that step, or is at that
+  step but from an asset later in the fixed line order (ETH, SOL, RAY), since the order's own line would have come
+  first. So the bot never waits on a silent asset and can retry within the same step. A rejected buy goes back to
+  scanning; a rejected sell is repeated.
 - The forced fallback only buys an asset that had a candle at the previous step and is not the one whose buy just
-  failed. Only in the last two steps may any asset take the buy.
+  failed. Only on the last step that can still fill (one step left) may any asset take the buy.
 - A return across a gap (missing candles) spans several steps, so it never enters the 15-minute volatility estimate.
 - `node test/synthetic.mjs` checks these paths: no dip at all, a missing candle after a buy, an asset that goes silent
-  for good, steps with no BTC candle, and an asset trading only every other step.
+  for good, steps with no BTC candle, an asset trading only every other step, a gapped asset in the last steps, a
+  same-step retry, a rejected sell, and an order whose asset comes last in its step.
 - The window end is derived from the first line (windows start on a 12-hour boundary and run 288 steps). A step
   counter backs it up. No order is sent on the last step, because it could never fill.
 - Deterministic: no clock, no randomness, no I/O but stdin/stdout. Unreadable lines are answered `{"action":"hold"}`.

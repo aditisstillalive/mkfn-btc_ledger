@@ -27,7 +27,10 @@ const HOLD_CANDLES = 3; // candles held after the fill before the exit order
 const FALLBACK_STEPS = 16; // the last 4 hours: trade without a 2-sigma dip, retrying until a fill
 const FALLBACK_FORCE_STEPS = 8; // in its first half the fallback still waits for a down candle (z <= FALLBACK_Z)
 const FALLBACK_Z = -0.5;
-const LAST_CHANCE_STEPS = 2; // in the last steps any asset may take the buy, gapped or not
+// Only on the last step that can still fill (one step left) may any asset take the buy, gapped or not. Earlier, a
+// gapped asset could take it, fail for lack of a candle and leave no step for a contiguous asset to retry.
+const LAST_CHANCE_STEPS = 1;
+const LINE_ORDER = ['ETH', 'SOL', 'RAY']; // the fixed order of the lines within one step
 
 type Decision = { action: 'hold' } | { action: 'buy' | 'sell'; pct: number };
 const HOLD: Decision = { action: 'hold' };
@@ -84,6 +87,19 @@ function observe(asset: string, t: number, close: number): { z: number; contiguo
   return { z, contiguous };
 }
 
+/**
+ * Whether the line (asset, t) proves that an order decided on (orderAsset, orderT) did not fill: the line is past the
+ * fill step, or at the fill step but later in the line order than the order's asset, whose line was then missing.
+ */
+function missedFill(orderAsset: string, orderT: number, asset: string, t: number): boolean {
+  const fillT = orderT + STEP_MS;
+  if (t > fillT) return true;
+  if (t < fillT) return false;
+  const i = LINE_ORDER.indexOf(asset);
+  const j = LINE_ORDER.indexOf(orderAsset);
+  return i >= 0 && j >= 0 && i > j;
+}
+
 function decide(asset: string, t: number, close: number): Decision {
   if (endT === 0) endT = windowEnd(t);
   if (t !== lastStepT) {
@@ -93,17 +109,18 @@ function decide(asset: string, t: number, close: number): Decision {
   const { z, contiguous } = observe(asset, t, close);
 
   // Resolve a waiting order. It filled only if its asset has a candle at the very next step, and that candle's line is
-  // the proof. Once any line is later than that step, the order is known to be rejected (no_candle), even if its asset
-  // never sends another line, so the bot never waits on a silent asset.
+  // the proof. The order is known to be rejected (no_candle) once a line is past that step, or is at that step but from
+  // an asset later in the line order (the order's own line would have come first). So the bot never waits on a silent
+  // asset, and can retry within the same step.
   if (trade.phase === 'buying') {
     if (trade.asset === asset && t === trade.t + STEP_MS) trade = { phase: 'holding', asset, held: 1 };
-    else if (t > trade.t + STEP_MS) {
+    else if (missedFill(trade.asset, trade.t, asset, t)) {
       failedAsset = trade.asset;
       trade = { phase: 'scan' };
     }
   } else if (trade.phase === 'selling') {
     if (trade.asset === asset && t === trade.t + STEP_MS) trade = { phase: 'done' };
-    else if (t > trade.t + STEP_MS) trade = { phase: 'holding', asset: trade.asset, held: HOLD_CANDLES }; // sell again on its next line
+    else if (missedFill(trade.asset, trade.t, asset, t)) trade = { phase: 'holding', asset: trade.asset, held: HOLD_CANDLES }; // sell again on its next line
   } else if (trade.phase === 'holding' && trade.asset === asset) {
     trade.held += 1;
   }
@@ -119,7 +136,7 @@ function decide(asset: string, t: number, close: number): Decision {
     const stepsLeft = Math.min((endT - t) / STEP_MS, WINDOW_STEPS - stepsSeen);
     const wantZ = stepsLeft <= FALLBACK_FORCE_STEPS ? Infinity : stepsLeft <= FALLBACK_STEPS ? FALLBACK_Z : DIP_Z;
     // A forced buy goes to an asset that is trading now (it had a candle at the previous step) and is not the one whose
-    // buy just failed for lack of a candle, unless the last two steps leave no other chance. (A dip's z is only
+    // buy just failed for lack of a candle, unless only the last fillable step is left. (A dip's z is only
     // ever non-zero on a contiguous candle.)
     const forced = wantZ !== DIP_Z;
     const eligible = stepsLeft <= LAST_CHANCE_STEPS || (contiguous && (!forced || asset !== failedAsset));

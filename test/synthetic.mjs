@@ -29,7 +29,8 @@ function feed(has) {
   return lines;
 }
 
-function run(name, has) {
+/** opts.sells: filled sells wanted; opts.rejected: rejected orders wanted (counted only when given). */
+function run(name, has, opts = {}) {
   const lines = feed(has);
   const input = lines.map((l) => JSON.stringify(l)).join('\n') + '\n';
   const r = spawnSync(process.execPath, [MAIN], { input, encoding: 'utf8' });
@@ -52,6 +53,9 @@ function run(name, has) {
     if (d.action === 'sell' && held) { filledSells++; held = false; }
   });
   if (filledBuys !== 1) fails.push(`${filledBuys} filled buys, want exactly 1`);
+  if (opts.sells !== undefined && filledSells !== opts.sells) fails.push(`${filledSells} filled sells, want ${opts.sells}`);
+  const rejected = log.filter((s) => s.endsWith('(rejected)')).length;
+  if (opts.rejected !== undefined && rejected !== opts.rejected) fails.push(`${rejected} rejected orders, want ${opts.rejected}`);
   const ok = fails.length === 0;
   console.log(`${ok ? 'PASS' : 'FAIL'} ${name}: ${log.join(', ') || 'no orders'}${filledSells ? '' : ' (closed by the final sale)'}`);
   for (const f of fails) console.log(`     ${f}`);
@@ -65,5 +69,18 @@ const results = [
   run('stuck asset in the forced stage', (a, k) => !(a === 'ETH' && k >= 281)),
   run('BTC gaps: steps with no line at all', (_a, k) => ![100, 200, 274, 283].includes(k)),
   run('ETH only every other step late: prefer a contiguous asset', (a, k) => !(a === 'ETH' && k >= 260 && k % 2 === 1)),
+  // Review regression: ETH only at k=285 (missing 284 and 286), SOL/RAY contiguous 284..287, nothing in 250..283.
+  // A gapped ETH must not take the buy at k=285 (2 steps left): SOL does, and fills at 286.
+  run('late gapped ETH must not take the buy with 2 steps left', (a, k) =>
+    k < 250 || (k >= 284 && (a === 'ETH' ? k === 285 : true))),
+  // ETH contiguous 284..285 takes the forced buy at 285 and has no candle at 286. SOL's line at 286 proves it (ETH's
+  // line would have come first), so SOL retries at once with 1 step left and fills at 287.
+  run('same-step retry: ETH buy rejected, SOL buys on the next step', (a, k) =>
+    k < 250 || (k >= 284 && (a === 'ETH' ? k <= 285 : true)), { rejected: 1 }),
+  // The sell decided on ETH at k=275 finds no ETH candle at 276: rejected, and sold again on ETH's next line (277).
+  run('rejected sell is retried', (a, k) => !(a === 'ETH' && k === 276), { sells: 1, rejected: 1 }),
+  // ETH/SOL absent at even steps late, so the fallback buys RAY at 272. At 273 ETH and SOL lines come before RAY's at
+  // the fill step: they must not be read as a rejection (no second buy, nothing rejected).
+  run('order asset last in its step: no false rejection', (a, k) => !(a !== 'RAY' && k >= 260 && k % 2 === 0), { sells: 1, rejected: 0 }),
 ];
 process.exit(results.every(Boolean) ? 0 : 1);
