@@ -5,7 +5,7 @@
 // 0.12% of holdings, while no signal measured on the practice window predicts a 15-minute alt/BTC move large enough to
 // pay that. So the bot keeps BTC and makes exactly the one round trip the bar requires, as cheaply as the rules allow
 // (20%), and times it: it waits for a sharp one-candle drop of an asset against BTC (a dip, which tends to revert) and
-// buys it for two candles. If no dip comes, a fallback near the end of the window makes the trade anyway, retrying until
+// holds it for three candles. If no dip comes, a fallback near the end of the window makes the trade anyway, retrying until
 // it fills, so the entry always has its filled trade. STRATEGY.md has the reasoning and the numbers.
 //
 // Protocol agent-fun/btc-ledger/v1: one JSON candle per line in (ETH, SOL, RAY per 15-minute step, prices in pBTC as
@@ -27,6 +27,7 @@ const HOLD_CANDLES = 3; // candles held after the fill before the exit order
 const FALLBACK_STEPS = 16; // the last 4 hours: trade without a 2-sigma dip, retrying until a fill
 const FALLBACK_FORCE_STEPS = 8; // in its first half the fallback still waits for a down candle (z <= FALLBACK_Z)
 const FALLBACK_Z = -0.5;
+const LAST_CHANCE_STEPS = 2; // in the last steps any asset may take the buy, gapped or not
 
 type Decision = { action: 'hold' } | { action: 'buy' | 'sell'; pct: number };
 const HOLD: Decision = { action: 'hold' };
@@ -52,28 +53,35 @@ let trade: Trade = { phase: 'scan' };
 let endT = 0; // close time of the window's last step, set from the first line
 let stepsSeen = 0;
 let lastStepT = 0;
+let failedAsset = ''; // the asset whose last buy was rejected for lack of a next candle
 
 /** The window's last close: windows start on a 12-hour boundary (00:15Z or 12:15Z first close) and run 288 steps. */
 function windowEnd(firstT: number): number {
   return Math.floor((firstT - STEP_MS) / HALF_DAY_MS) * HALF_DAY_MS + WINDOW_STEPS * STEP_MS;
 }
 
-/** Updates an asset's stats with a new close and returns the close-to-close move in EWMA sigmas (0 when unknown). */
-function observe(asset: string, t: number, close: number): number {
+/**
+ * Updates an asset's stats with a new close. Returns the close-to-close move in EWMA sigmas (0 when unknown) and whether
+ * the asset also had a candle at the previous step. A return across a gap spans several steps, so it never enters the
+ * 15-minute variance or the warm-up count: the gap only re-bases the last close.
+ */
+function observe(asset: string, t: number, close: number): { z: number; contiguous: boolean } {
   const s = stats.get(asset);
   if (s === undefined) {
     stats.set(asset, { lastT: t, lastClose: close, variance: 0, n: 0 });
-    return 0;
+    return { z: 0, contiguous: false };
   }
-  const r = Math.log(close / s.lastClose);
   const contiguous = t === s.lastT + STEP_MS;
   let z = 0;
-  if (contiguous && s.n >= WARMUP && s.variance > 0) z = r / Math.sqrt(s.variance);
-  s.variance = s.n === 0 ? r * r : EWMA_LAMBDA * s.variance + (1 - EWMA_LAMBDA) * r * r;
-  s.n += 1;
+  if (contiguous) {
+    const r = Math.log(close / s.lastClose);
+    if (s.n >= WARMUP && s.variance > 0) z = r / Math.sqrt(s.variance);
+    s.variance = s.n === 0 ? r * r : EWMA_LAMBDA * s.variance + (1 - EWMA_LAMBDA) * r * r;
+    s.n += 1;
+  }
   s.lastT = t;
   s.lastClose = close;
-  return z;
+  return { z, contiguous };
 }
 
 function decide(asset: string, t: number, close: number): Decision {
@@ -82,13 +90,20 @@ function decide(asset: string, t: number, close: number): Decision {
     stepsSeen += 1;
     lastStepT = t;
   }
-  const z = observe(asset, t, close);
+  const { z, contiguous } = observe(asset, t, close);
 
-  // Resolve the order decided on this asset's previous line: it filled only if this candle is the very next step.
-  if (trade.phase === 'buying' && trade.asset === asset) {
-    trade = t === trade.t + STEP_MS ? { phase: 'holding', asset, held: 1 } : { phase: 'scan' };
-  } else if (trade.phase === 'selling' && trade.asset === asset) {
-    trade = t === trade.t + STEP_MS ? { phase: 'done' } : { phase: 'holding', asset, held: HOLD_CANDLES };
+  // Resolve a waiting order. It filled only if its asset has a candle at the very next step, and that candle's line is
+  // the proof. Once any line is later than that step, the order is known to be rejected (no_candle), even if its asset
+  // never sends another line, so the bot never waits on a silent asset.
+  if (trade.phase === 'buying') {
+    if (trade.asset === asset && t === trade.t + STEP_MS) trade = { phase: 'holding', asset, held: 1 };
+    else if (t > trade.t + STEP_MS) {
+      failedAsset = trade.asset;
+      trade = { phase: 'scan' };
+    }
+  } else if (trade.phase === 'selling') {
+    if (trade.asset === asset && t === trade.t + STEP_MS) trade = { phase: 'done' };
+    else if (t > trade.t + STEP_MS) trade = { phase: 'holding', asset: trade.asset, held: HOLD_CANDLES }; // sell again on its next line
   } else if (trade.phase === 'holding' && trade.asset === asset) {
     trade.held += 1;
   }
@@ -103,7 +118,12 @@ function decide(asset: string, t: number, close: number): Decision {
   if (trade.phase === 'scan') {
     const stepsLeft = Math.min((endT - t) / STEP_MS, WINDOW_STEPS - stepsSeen);
     const wantZ = stepsLeft <= FALLBACK_FORCE_STEPS ? Infinity : stepsLeft <= FALLBACK_STEPS ? FALLBACK_Z : DIP_Z;
-    if (z <= wantZ) {
+    // A forced buy goes to an asset that is trading now (it had a candle at the previous step) and is not the one whose
+    // buy just failed for lack of a candle, unless the last two steps leave no other chance. (A dip's z is only
+    // ever non-zero on a contiguous candle.)
+    const forced = wantZ !== DIP_Z;
+    const eligible = stepsLeft <= LAST_CHANCE_STEPS || (contiguous && (!forced || asset !== failedAsset));
+    if (z <= wantZ && eligible) {
       trade = { phase: 'buying', asset, t };
       return { action: 'buy', pct: BUY_PCT };
     }
