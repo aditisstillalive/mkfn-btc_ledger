@@ -6,7 +6,8 @@
 // pay that. So the bot keeps BTC and makes exactly the one round trip the bar requires, as cheaply as the rules allow
 // (20%), and times it: it waits for a sharp one-candle drop of an asset against BTC (a dip, which tends to revert) and
 // holds it for three candles. If no dip comes, a fallback near the end of the window makes the trade anyway, retrying until
-// it fills, so the entry always has its filled trade. STRATEGY.md has the reasoning and the numbers.
+// it fills, so the entry always has its filled trade. STRATEGY.md has the reasoning and the numbers. CONFIG can trade
+// every dip (maxRoundTrips, maxLegs) for research; research/heldout.py shows why the graded defaults trade once.
 //
 // Protocol agent-fun/btc-ledger/v1: one JSON candle per line in (ETH, SOL, RAY per 15-minute step, prices in pBTC as
 // decimal strings), exactly one JSON decision per line out. Deterministic: no clock, no randomness, no I/O but stdio.
@@ -14,22 +15,30 @@
 const STEP_MS = 15 * 60_000;
 const HALF_DAY_MS = 12 * 3_600_000;
 const WINDOW_STEPS = 288; // both the practice and the final window are 288 steps of 15 minutes
-const BUY_PCT = 20; // the smallest trade the rules allow: fees scale with size, the edge does not
-const DIP_Z = -2.0; // a close-to-close move at most this many EWMA sigmas counts as a dip
-// Candles of an asset before its volatility estimate is trusted: above the EWMA's ~1/(1-λ) ≈ 17-sample memory, so an
-// early, under-estimated variance cannot fake a 2-sigma dip.
-const WARMUP = 24;
-const EWMA_LAMBDA = 0.94;
-// Practice window, 21 dips at z <= -2 pooled over ETH/SOL/RAY, mean drift-adjusted move from the fill open:
-// +28 bp after 1 candle, +55 after 2, +84 after 3, +91 after 4, then flat. Three candles keeps most of the bounce
-// for the least exposure (sd ~75 bp on the asset, ~15 bp on 20% of holdings).
-const HOLD_CANDLES = 3; // candles held after the fill before the exit order
-const FALLBACK_STEPS = 16; // the last 4 hours: trade without a 2-sigma dip, retrying until a fill
-const FALLBACK_FORCE_STEPS = 8; // in its first half the fallback still waits for a down candle (z <= FALLBACK_Z)
-const FALLBACK_Z = -0.5;
-// Only on the last step that can still fill (one step left) may any asset take the buy, gapped or not. Earlier, a
-// gapped asset could take it, fail for lack of a candle and leave no step for a contiguous asset to retry.
-const LAST_CHANCE_STEPS = 1;
+/** Every tunable of the bot. The graded run uses these defaults; `node main.ts '<json>'` overrides them for research. */
+const CONFIG = {
+  /** Percent of holdings per leg: the edge scales with size, and so does the drawdown it risks. */
+  buyPct: 20,
+  /** A close-to-close move at most this many EWMA sigmas counts as a dip. */
+  dipZ: -2.0,
+  /** Candles before an asset's volatility is trusted: above the EWMA's ~1/(1-λ) ≈ 17-sample memory. */
+  warmup: 24,
+  lambda: 0.94,
+  /** Candles held after the fill before the exit order. */
+  hold: 3,
+  /** Dip legs open at once, across assets (one per asset at most). */
+  maxLegs: 1,
+  /** Dip legs over the whole window; the required-trade fallback is extra. */
+  maxRoundTrips: 1,
+  /** The last 4 hours: with no filled trade yet, buy without a 2-sigma dip, retrying until a fill. */
+  fallbackSteps: 16,
+  /** In its first half the fallback still waits for a down candle (z <= fallbackZ). */
+  fallbackForceSteps: 8,
+  fallbackZ: -0.5,
+  /** Only on the last step that can still fill may a gapped or just-failed asset take the fallback buy. */
+  lastChanceSteps: 1,
+};
+if (process.argv[2]) Object.assign(CONFIG, JSON.parse(process.argv[2]));
 const LINE_ORDER = ['ETH', 'SOL', 'RAY']; // the fixed order of the lines within one step
 
 type Decision = { action: 'hold' } | { action: 'buy' | 'sell'; pct: number };
@@ -43,16 +52,16 @@ interface AssetStats {
   n: number;
 }
 
-/** The single round trip, as a small state machine. */
-type Trade =
-  | { phase: 'scan' }
-  | { phase: 'buying'; asset: string; t: number }
-  | { phase: 'holding'; asset: string; held: number }
-  | { phase: 'selling'; asset: string; t: number }
-  | { phase: 'done' };
+/** One round trip in one asset, as a small state machine; an asset with no leg is flat. */
+type Leg =
+  | { phase: 'buying'; t: number; fallback: boolean }
+  | { phase: 'holding'; held: number }
+  | { phase: 'selling'; t: number };
 
 const stats = new Map<string, AssetStats>();
-let trade: Trade = { phase: 'scan' };
+const legs = new Map<string, Leg>();
+let filledBuys = 0; // buys known to have filled: the bar needs one
+let roundTrips = 0; // dip legs started and not rejected
 let endT = 0; // close time of the window's last step, set from the first line
 let stepsSeen = 0;
 let lastStepT = 0;
@@ -78,8 +87,8 @@ function observe(asset: string, t: number, close: number): { z: number; contiguo
   let z = 0;
   if (contiguous) {
     const r = Math.log(close / s.lastClose);
-    if (s.n >= WARMUP && s.variance > 0) z = r / Math.sqrt(s.variance);
-    s.variance = s.n === 0 ? r * r : EWMA_LAMBDA * s.variance + (1 - EWMA_LAMBDA) * r * r;
+    if (s.n >= CONFIG.warmup && s.variance > 0) z = r / Math.sqrt(s.variance);
+    s.variance = s.n === 0 ? r * r : CONFIG.lambda * s.variance + (1 - CONFIG.lambda) * r * r;
     s.n += 1;
   }
   s.lastT = t;
@@ -108,41 +117,58 @@ function decide(asset: string, t: number, close: number): Decision {
   }
   const { z, contiguous } = observe(asset, t, close);
 
-  // Resolve a waiting order. It filled only if its asset has a candle at the very next step, and that candle's line is
-  // the proof. The order is known to be rejected (no_candle) once a line is past that step, or is at that step but from
-  // an asset later in the line order (the order's own line would have come first). So the bot never waits on a silent
+  // Resolve every waiting order. One filled only if its asset has a candle at the very next step, and that candle's line
+  // is the proof. It is known to be rejected (no_candle) once a line is past that step, or is at that step but from an
+  // asset later in the line order (the order's own line would have come first). So the bot never waits on a silent
   // asset, and can retry within the same step.
-  if (trade.phase === 'buying') {
-    if (trade.asset === asset && t === trade.t + STEP_MS) trade = { phase: 'holding', asset, held: 1 };
-    else if (missedFill(trade.asset, trade.t, asset, t)) {
-      failedAsset = trade.asset;
-      trade = { phase: 'scan' };
+  for (const [a, leg] of legs) {
+    if (leg.phase === 'buying') {
+      if (a === asset && t === leg.t + STEP_MS) {
+        legs.set(a, { phase: 'holding', held: 1 });
+        filledBuys += 1;
+      } else if (missedFill(a, leg.t, asset, t)) {
+        failedAsset = a;
+        if (!leg.fallback) roundTrips -= 1; // a rejected dip leg does not use up the budget
+        legs.delete(a);
+      }
+    } else if (leg.phase === 'selling') {
+      if (a === asset && t === leg.t + STEP_MS) legs.delete(a);
+      else if (missedFill(a, leg.t, asset, t)) legs.set(a, { phase: 'holding', held: CONFIG.hold }); // sell again on its next line
+    } else if (a === asset && leg.held < CONFIG.hold) {
+      leg.held += 1;
     }
-  } else if (trade.phase === 'selling') {
-    if (trade.asset === asset && t === trade.t + STEP_MS) trade = { phase: 'done' };
-    else if (missedFill(trade.asset, trade.t, asset, t)) trade = { phase: 'holding', asset: trade.asset, held: HOLD_CANDLES }; // sell again on its next line
-  } else if (trade.phase === 'holding' && trade.asset === asset) {
-    trade.held += 1;
   }
 
   const lastStep = t >= endT; // an order decided on the last step never fills
   if (lastStep) return HOLD;
 
-  if (trade.phase === 'holding' && trade.asset === asset && trade.held >= HOLD_CANDLES) {
-    trade = { phase: 'selling', asset, t };
-    return { action: 'sell', pct: 100 };
+  const leg = legs.get(asset);
+  if (leg !== undefined) {
+    if (leg.phase === 'holding' && leg.held >= CONFIG.hold) {
+      legs.set(asset, { phase: 'selling', t });
+      return { action: 'sell', pct: 100 };
+    }
+    return HOLD;
   }
-  if (trade.phase === 'scan') {
+
+  // A dip leg: a 2-sigma drop against BTC on a contiguous, warmed-up candle, within the leg and round-trip budgets.
+  if (z <= CONFIG.dipZ && contiguous && legs.size < CONFIG.maxLegs && roundTrips < CONFIG.maxRoundTrips) {
+    roundTrips += 1;
+    legs.set(asset, { phase: 'buying', t, fallback: false });
+    return { action: 'buy', pct: CONFIG.buyPct };
+  }
+
+  // The required-trade fallback, only while no buy has filled and nothing is open or waiting.
+  if (filledBuys === 0 && legs.size === 0) {
     const stepsLeft = Math.min((endT - t) / STEP_MS, WINDOW_STEPS - stepsSeen);
-    const wantZ = stepsLeft <= FALLBACK_FORCE_STEPS ? Infinity : stepsLeft <= FALLBACK_STEPS ? FALLBACK_Z : DIP_Z;
-    // A forced buy goes to an asset that is trading now (it had a candle at the previous step) and is not the one whose
-    // buy just failed for lack of a candle, unless only the last fillable step is left. (A dip's z is only
-    // ever non-zero on a contiguous candle.)
-    const forced = wantZ !== DIP_Z;
-    const eligible = stepsLeft <= LAST_CHANCE_STEPS || (contiguous && (!forced || asset !== failedAsset));
+    if (stepsLeft > CONFIG.fallbackSteps) return HOLD;
+    const wantZ = stepsLeft <= CONFIG.fallbackForceSteps ? Infinity : CONFIG.fallbackZ;
+    // The forced buy goes to an asset that is trading now (it had a candle at the previous step) and is not the one
+    // whose buy just failed for lack of a candle, unless only the last fillable step is left.
+    const eligible = stepsLeft <= CONFIG.lastChanceSteps || (contiguous && asset !== failedAsset);
     if (z <= wantZ && eligible) {
-      trade = { phase: 'buying', asset, t };
-      return { action: 'buy', pct: BUY_PCT };
+      legs.set(asset, { phase: 'buying', t, fallback: true });
+      return { action: 'buy', pct: 20 }; // the bar's trade at the smallest size the rules allow
     }
   }
   return HOLD;

@@ -33,6 +33,28 @@ Why only one trade, when the dip edge (~+84 bp) exceeds the 60 bp round-trip fee
 1.5 standard errors on a single 3-day window. That is not enough to clearly pay costs and the extra drawdown risk, so
 it times the trade the bar forces anyway and adds none.
 
+## Held-out evidence (research/heldout.py)
+
+`research/engine.py` replays the rules exactly: it matches the kit's grade-local to the pBTC on main.ts and the
+momentum baseline. `research/heldout.py` scores main.ts and causal alternatives on the practice window (full), its
+halves (H1, H2; parameters picked on H1 only), and two stress variants. Detrend removes each alt's +7–9% practice
+drift against BTC; inverted makes the alts fall at that rate instead. Score / worst drawdown / trades:
+
+| bot | full | H2 | detrend | inverted |
+|---|---|---|---|---|
+| main.ts (one timed trade) | 0.9972 / 0.14% / 2 | 0.9982 / 0.09% / 2 | 0.9972 / 0.14% / 2 | 0.9969 / 0.16% / 2 |
+| every 2σ dip, hold 3 | 0.9958 / 0.52% / 28 | 0.9961 / 0.31% / 14 | 0.9850 / 0.79% / 32 | 0.9698 / 1.54% / 38 |
+| every 2.5σ dip, hold 6 | 1.0010 / 0.34% / 12 | 1.0011 / 0.31% / 8 | 1.0000 / 0.33% / 14 | 0.9947 / 0.54% / 14 |
+| trend filter L=32, 1.5σ | 1.0125 / 1.21% / 6 | 1.0120 / 1.20% / 4 | 0.9948 / 1.21% / 6 | 0.9887 / 1.30% / 5 |
+
+Every alternative that beats main.ts on the practice window gets its gain from the alts' uptrend in that window, and
+gives it back when the trend is removed or reversed. The final window (Dec 11–14) is recorded after entries close,
+so its trend is unknown. main.ts is the only row that is flat across all of them.
+
+The practice leaderboard's top entries all show the same score, 1.4295 (final BTC ×1.437, 49–50 trades). A
+perfect-foresight rotation between BTC and the three alts on the practice candles reaches ×1.440 with about
+50 switches. Those entries replay the practice window's hindsight optimum, which cannot carry over to the final.
+
 ## Robustness
 
 - Fills are checked from timestamps: an order filled only if that asset's next line is exactly 15 minutes later.
